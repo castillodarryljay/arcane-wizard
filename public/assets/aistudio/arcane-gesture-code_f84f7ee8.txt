@@ -1,0 +1,369 @@
+
+===== FILE: package.json =====
+{
+  "name": "arcane-gesture",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": { "dev": "vite", "build": "vite build", "preview": "vite preview" },
+  "dependencies": { "@mediapipe/tasks-vision": "0.10.14", "three": "0.160.0" },
+  "devDependencies": { "vite": "5.4.11" }
+}
+
+===== FILE: vite.config.js =====
+export default { base: './' };
+
+===== FILE: index.html =====
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane Gesture</title>
+<style>
+:root{--ink:#140c24;--gold:#e9c46a;--vio:#7b4fd8;--ember:#ff6b3d}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--ink);color:#f1e9ff;font-family:Georgia,'Times New Roman',serif;overflow:hidden}
+#game{position:fixed;inset:0}
+#pip{position:fixed;right:12px;bottom:12px;width:220px;height:165px;border:2px solid var(--gold);border-radius:6px;overflow:hidden;background:#000}
+#pip video,#pip canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#hud{position:fixed;left:12px;top:12px;font-size:14px;line-height:1.5;text-shadow:0 1px 3px #000}
+.bar{width:200px;height:10px;background:#0006;border:1px solid var(--gold);margin:3px 0}
+.bar i{display:block;height:100%;width:100%}
+#hp i{background:#e0405a}#mp i{background:#4fa3ff}#ehp i{background:#b04fd8}
+#gesture{position:fixed;left:50%;top:12px;transform:translateX(-50%);color:var(--gold);font-size:18px}
+#cross{position:fixed;width:26px;height:26px;margin:-13px;border:2px solid var(--gold);border-radius:50%;pointer-events:none;display:none}
+#menu{position:fixed;inset:0;background:radial-gradient(circle at 50% 30%,#2b1850,#0d0718);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:20px;z-index:5}
+#menu h1{font-size:clamp(34px,8vw,72px);margin:0;letter-spacing:.06em;color:var(--gold)}
+#menu p{max-width:520px;margin:0;opacity:.85}
+.cls{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+button{font:inherit;color:#f1e9ff;background:#2a1850;border:2px solid var(--gold);padding:10px 16px;border-radius:4px;cursor:pointer}
+button.on,button:hover{background:var(--vio)}
+#msg{color:#ffb3b3;min-height:1.2em}
+</style>
+</head>
+<body>
+<div id="game"></div>
+<div id="cross"></div>
+<div id="hud"><div id="lvl">Level 1</div><div class="bar" id="hp"><i></i></div><div class="bar" id="mp"><i></i></div><div>Enemy</div><div class="bar" id="ehp"><i></i></div></div>
+<div id="gesture"></div>
+<div id="pip"><video id="vid" playsinline muted></video><canvas id="ov" width="320" height="240"></canvas></div>
+<div id="menu">
+<h1>Arcane Gesture</h1>
+<p>Left hand moves you: open palm is the joystick, fist stops. Right hand aims and casts: point = bolt, peace sign = twin shot, pinch = homing orb, open palm = blast, hold fist then open = charged spell. Both open palms together = shield.</p>
+<div class="cls" id="cls"></div>
+<button id="start">Start camera and duel</button>
+<div id="msg"></div>
+</div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
+
+===== FILE: src/main.js =====
+import * as THREE from 'three';
+import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+// ---------- classes (each has its own color and on-hit effect) ----------
+const CLASSES = {
+  Pyromancer: { color: 0xff6b3d, fx: 'burn' },
+  Cryomancer: { color: 0x66ccff, fx: 'slow' },
+  Stormcaller: { color: 0xf5e663, fx: 'chain' },
+};
+let mage = localStorage.getItem('ag_class') || 'Pyromancer';
+let xp = +(localStorage.getItem('ag_xp') || 0);
+const $ = (id) => document.getElementById(id);
+const level = () => 1 + Math.floor(xp / 100);
+
+const clsBox = $('cls');
+Object.keys(CLASSES).forEach((n) => {
+  const b = document.createElement('button');
+  b.textContent = n;
+  b.className = n === mage ? 'on' : '';
+  b.onclick = () => {
+    mage = n;
+    localStorage.setItem('ag_class', n);
+    [...clsBox.children].forEach((c) => c.classList.toggle('on', c === b));
+  };
+  clsBox.appendChild(b);
+});
+
+// ---------- three.js scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+$('game').appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x120a22);
+scene.fog = new THREE.Fog(0x120a22, 10, 45);
+const cam = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 100);
+cam.position.set(0, 1.6, 8);
+scene.add(cam);
+scene.add(new THREE.HemisphereLight(0xb9a6ff, 0x2a1a40, 1.1));
+const floor = new THREE.Mesh(new THREE.CircleGeometry(16, 48), new THREE.MeshStandardMaterial({ color: 0x2b1d4a }));
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+for (let i = 0; i < 8; i++) {
+  const a = (i / 8) * Math.PI * 2;
+  const p = new THREE.Mesh(new THREE.BoxGeometry(0.8, 4 + (i % 3), 0.8), new THREE.MeshStandardMaterial({ color: 0x4a3a78 }));
+  p.position.set(Math.cos(a) * 15, 2, Math.sin(a) * 15);
+  scene.add(p);
+}
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  cam.aspect = innerWidth / innerHeight;
+  cam.updateProjectionMatrix();
+});
+
+// ---------- POV hands: 21 joints each, parented to camera ----------
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+function makeHand(color) {
+  const g = new THREE.Group();
+  const joints = [];
+  for (let i = 0; i < 21; i++) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(0.018, 8, 8), new THREE.MeshBasicMaterial({ color }));
+    g.add(m);
+    joints.push(m);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(BONES.length * 6), 3));
+  const lines = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color }));
+  lines.frustumCulled = false;
+  g.add(lines);
+  g.visible = false;
+  cam.add(g);
+  return { g, joints, geo };
+}
+const handViews = [makeHand(0xe9c46a), makeHand(0x9ad1ff)];
+function poseHand(view, lm) {
+  const h = 0.62, w = h * cam.aspect;
+  const P = lm.map((p) => new THREE.Vector3((0.5 - p.x) * w * 1.6, (0.5 - p.y) * h * 1.6 - 0.05, -0.9 - p.z * 2));
+  P.forEach((v, i) => view.joints[i].position.copy(v));
+  const a = view.geo.attributes.position;
+  BONES.forEach(([s, e], i) => {
+    a.setXYZ(i * 2, P[s].x, P[s].y, P[s].z);
+    a.setXYZ(i * 2 + 1, P[e].x, P[e].y, P[e].z);
+  });
+  a.needsUpdate = true;
+  view.g.visible = true;
+}
+
+// ---------- gesture recognition ----------
+const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function classify(lm) {
+  const ext = (t, p) => d(lm[t], lm[0]) > d(lm[p], lm[0]) * 1.15;
+  const f = [ext(8, 6), ext(12, 10), ext(16, 14), ext(20, 18)];
+  const n = f.filter(Boolean).length;
+  if (d(lm[4], lm[8]) < d(lm[0], lm[9]) * 0.28) return 'pinch';
+  if (n === 4) return 'palm';
+  if (n === 0) return 'fist';
+  if (f[0] && f[1] && n === 2) return 'peace';
+  if (f[0] && n === 1) return 'point';
+  return 'other';
+}
+// smooth gestures with a short stability filter
+const stable = { L: { g: 'none', t: 0, last: 'none' }, R: { g: 'none', t: 0, last: 'none' } };
+function smooth(slot, g, now) {
+  const s = stable[slot];
+  if (g !== s.last) { s.last = g; s.t = now; }
+  if (now - s.t > 0.12) s.g = g;
+  return s.g;
+}
+
+// ---------- game state ----------
+const st = { running: false, hp: 100, mp: 100, shield: 0, ehp: 100, eMax: 100, enemyLevel: 1, slow: 0, burn: 0, charge: 0, neutral: null, aim: new THREE.Vector2(0, 0), cd: {}, vel: new THREE.Vector3() };
+const enemy = new THREE.Mesh(new THREE.IcosahedronGeometry(0.7, 1), new THREE.MeshStandardMaterial({ color: 0xb04fd8, emissive: 0x3a1066 }));
+enemy.position.set(0, 1.6, -6);
+scene.add(enemy);
+const shieldMesh = new THREE.Mesh(new THREE.SphereGeometry(1.2, 24, 16), new THREE.MeshBasicMaterial({ color: 0x66ffcc, transparent: true, opacity: 0.25 }));
+shieldMesh.visible = false;
+scene.add(shieldMesh);
+const shots = []; // {m, v, own, dmg, home}
+function spawn(dir, own, dmg, speed, opts = {}) {
+  const color = own ? CLASSES[mage].color : 0xb04fd8;
+  const m = new THREE.Mesh(new THREE.SphereGeometry(opts.size || 0.16, 12, 12), new THREE.MeshBasicMaterial({ color }));
+  m.position.copy(own ? cam.position.clone().add(dir.clone().multiplyScalar(0.8)) : enemy.position.clone());
+  scene.add(m);
+  shots.push({ m, v: dir.clone().multiplyScalar(speed), own, dmg, home: opts.home, life: 4 });
+}
+function ready(name, cdTime, cost, now) {
+  if ((st.cd[name] || 0) > now || st.mp < cost) return false;
+  st.cd[name] = now + cdTime;
+  st.mp -= cost;
+  return true;
+}
+const ray = new THREE.Raycaster();
+function aimDir() {
+  ray.setFromCamera(st.aim, cam);
+  return ray.ray.direction.clone();
+}
+function cast(g, now) {
+  const dir = aimDir();
+  if (g === 'point' && ready('bolt', 0.35, 4, now)) spawn(dir, true, 8, 22);
+  else if (g === 'peace' && ready('twin', 1, 12, now)) {
+    const side = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0, 1, 0)).multiplyScalar(0.08);
+    spawn(dir.clone().add(side).normalize(), true, 7, 20);
+    spawn(dir.clone().sub(side).normalize(), true, 7, 20);
+  } else if (g === 'pinch' && ready('orb', 1.4, 15, now)) spawn(dir, true, 14, 9, { home: true, size: 0.22 });
+  else if (g === 'palm' && st.charge > 0.8 && ready('big', 2.5, 30, now)) spawn(dir, true, 35, 16, { size: 0.5 });
+  else if (g === 'palm' && ready('blast', 1.5, 18, now)) spawn(dir, true, 16, 18, { size: 0.32 });
+  if (g !== 'fist') st.charge = 0;
+}
+function hitEnemy(dmg) {
+  const fx = CLASSES[mage].fx;
+  if (fx === 'burn') st.burn = 3;
+  if (fx === 'slow') st.slow = 2.5;
+  if (fx === 'chain') dmg *= 1.25;
+  st.ehp -= dmg;
+  xp += 2;
+  enemy.material.emissive.setHex(0xffffff);
+  setTimeout(() => enemy.material.emissive.setHex(0x3a1066), 60);
+}
+
+// ---------- hand tracking ----------
+let landmarker, video, ovCtx;
+async function startTracking() {
+  const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  const opts = (delegate) => ({
+    baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
+    runningMode: 'VIDEO',
+    numHands: 2,
+  });
+  try { landmarker = await HandLandmarker.createFromOptions(fileset, opts('GPU')); }
+  catch { landmarker = await HandLandmarker.createFromOptions(fileset, opts('CPU')); }
+}
+async function begin() {
+  const msg = $('msg');
+  msg.textContent = 'Starting camera and hand tracking...';
+  try {
+    video = $('vid');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 }, audio: false });
+    await video.play();
+    await startTracking();
+  } catch (e) {
+    msg.textContent = 'Camera or tracking failed: ' + (e.message || e) + '. Allow camera access and use HTTPS or localhost.';
+    return;
+  }
+  ovCtx = $('ov').getContext('2d');
+  $('menu').style.display = 'none';
+  $('cross').style.display = 'block';
+  st.running = true;
+  last = performance.now() / 1000;
+  requestAnimationFrame(loop);
+}
+$('start').onclick = begin;
+
+// ---------- main loop ----------
+let last = 0, lastVideoTime = -1, hands = { L: null, R: null }, gestureText = '';
+function readHands(now) {
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, performance.now());
+  const list = (res.landmarks || []).map((lm) => ({ lm, x: 1 - lm[0].x }));
+  list.sort((a, b) => a.x - b.x); // mirrored screen: leftmost = your left hand
+  hands = { L: null, R: null };
+  if (list.length === 2) { hands.L = list[0]; hands.R = list[1]; }
+  else if (list.length === 1) hands.R = list[0];
+  ovCtx.clearRect(0, 0, 320, 240);
+  [hands.L, hands.R].forEach((h, i) => {
+    if (!h) return;
+    ovCtx.strokeStyle = i ? '#9ad1ff' : '#e9c46a';
+    ovCtx.fillStyle = ovCtx.strokeStyle;
+    BONES.forEach(([s, e]) => {
+      ovCtx.beginPath();
+      ovCtx.moveTo(h.lm[s].x * 320, h.lm[s].y * 240);
+      ovCtx.lineTo(h.lm[e].x * 320, h.lm[e].y * 240);
+      ovCtx.stroke();
+    });
+    ovCtx.fillText(i ? 'CAST' : 'MOVE', h.lm[0].x * 320, h.lm[0].y * 240 + 14);
+  });
+}
+function loop() {
+  if (!st.running) return;
+  requestAnimationFrame(loop);
+  const now = performance.now() / 1000;
+  const dt = Math.min(now - last, 0.05);
+  last = now;
+  readHands(now);
+
+  handViews.forEach((v) => (v.g.visible = false));
+  let gL = 'none', gR = 'none';
+  if (hands.L) { poseHand(handViews[0], hands.L.lm); gL = smooth('L', classify(hands.L.lm), now); }
+  if (hands.R) { poseHand(handViews[1], hands.R.lm); gR = smooth('R', classify(hands.R.lm), now); }
+
+  // movement (left hand joystick)
+  const move = new THREE.Vector3();
+  if (hands.L && gL === 'palm') {
+    const c = hands.L.lm[9];
+    const cx = 1 - c.x, cy = c.y;
+    if (!st.neutral) st.neutral = { x: cx, y: cy };
+    const dx = cx - st.neutral.x, dy = cy - st.neutral.y;
+    if (Math.abs(dx) > 0.08) move.x = Math.sign(dx) * Math.min(1, (Math.abs(dx) - 0.08) * 5);
+    if (Math.abs(dy) > 0.08) move.z = Math.sign(dy) * Math.min(1, (Math.abs(dy) - 0.08) * 5); // hand up = forward
+  } else if (gL === 'fist') st.neutral = null;
+  cam.position.x = THREE.MathUtils.clamp(cam.position.x + move.x * 5 * dt, -12, 12);
+  cam.position.z = THREE.MathUtils.clamp(cam.position.z + move.z * 5 * dt, -2, 13);
+
+  // aiming + casting (right hand)
+  if (hands.R) {
+    const t = hands.R.lm[8];
+    st.aim.set(-(t.x * 2 - 1), -(t.y * 2 - 1)); // camera feed is mirrored
+    $('cross').style.left = ((st.aim.x + 1) / 2) * innerWidth + 'px';
+    $('cross').style.top = ((1 - st.aim.y) / 2) * innerHeight + 'px';
+    if (gR === 'fist') st.charge += dt;
+    cast(gR, now);
+  }
+  // shield: both open palms close together
+  if (hands.L && hands.R && gL === 'palm' && gR === 'palm' && Math.abs(hands.L.x - hands.R.x) < 0.22 && ready('shield', 6, 25, now)) st.shield = 3;
+  st.shield = Math.max(0, st.shield - dt);
+  shieldMesh.visible = st.shield > 0;
+  shieldMesh.position.copy(cam.position);
+
+  gestureText = `Move: ${gL}   Cast: ${gR}${st.charge > 0.8 ? ' (charged)' : ''}`;
+  if (!hands.L && !hands.R) gestureText = 'Hand lost, move into frame';
+  $('gesture').textContent = gestureText;
+
+  // enemy ai
+  const sp = st.slow > 0 ? 0.4 : 1;
+  st.slow = Math.max(0, st.slow - dt);
+  if (st.burn > 0) { st.ehp -= 4 * dt; st.burn -= dt; }
+  enemy.position.x = Math.sin(now * 0.8 * sp) * 6;
+  enemy.position.y = 1.6 + Math.sin(now * 2) * 0.3;
+  enemy.rotation.y += dt;
+  st.cd.enemy = st.cd.enemy || now + 2;
+  if (now > st.cd.enemy) {
+    st.cd.enemy = now + (2.2 - Math.min(1, st.enemyLevel * 0.1)) / sp;
+    spawn(cam.position.clone().sub(enemy.position).normalize(), false, 6 + st.enemyLevel, 10);
+  }
+
+  // projectiles
+  for (let i = shots.length - 1; i >= 0; i--) {
+    const s = shots[i];
+    if (s.home) s.v.lerp(enemy.position.clone().sub(s.m.position).normalize().multiplyScalar(s.v.length()), 0.08);
+    s.m.position.addScaledVector(s.v, dt);
+    s.life -= dt;
+    let dead = s.life <= 0;
+    if (s.own && s.m.position.distanceTo(enemy.position) < 0.9) { hitEnemy(s.dmg); dead = true; }
+    if (!s.own && s.m.position.distanceTo(cam.position) < 0.9) {
+      if (st.shield <= 0) { st.hp -= s.dmg; $('game').style.boxShadow = 'inset 0 0 120px #f00a'; setTimeout(() => ($('game').style.boxShadow = ''), 120); }
+      dead = true;
+    }
+    if (dead) { scene.remove(s.m); shots.splice(i, 1); }
+  }
+
+  // regen, win/lose
+  st.mp = Math.min(100, st.mp + 8 * dt);
+  if (st.ehp <= 0) {
+    xp += 25;
+    st.enemyLevel++;
+    st.eMax = 100 + st.enemyLevel * 20;
+    st.ehp = st.eMax;
+    st.hp = Math.min(100, st.hp + 30);
+    localStorage.setItem('ag_xp', xp);
+  }
+  if (st.hp <= 0) { st.hp = 100; st.ehp = st.eMax; st.enemyLevel = Math.max(1, st.enemyLevel - 1); shots.forEach((s) => scene.remove(s.m)); shots.length = 0; }
+  $('lvl').textContent = `${mage} - Level ${level()} (${xp % 100}/100 XP)`;
+  $('hp').firstChild.style.width = Math.max(0, st.hp) + '%';
+  $('mp').firstChild.style.width = st.mp + '%';
+  $('ehp').firstChild.style.width = Math.max(0, (st.ehp / st.eMax) * 100) + '%';
+  renderer.render(scene, cam);
+}

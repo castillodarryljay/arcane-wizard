@@ -1,0 +1,6 @@
+{
+  "name": "Arcane Gesture",
+  "description": "First-person 3D wizard duel controlled by webcam hand gestures with MediaPipe Hands and Three.js.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
