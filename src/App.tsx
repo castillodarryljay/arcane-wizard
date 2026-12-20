@@ -38,6 +38,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<ArcaneGameEngine | null>(null);
+  const startingRef = useRef(false);
 
   const hpFillRef = useRef<HTMLDivElement | null>(null);
   const hpGhostRef = useRef<HTMLDivElement | null>(null);
@@ -54,7 +55,7 @@ export default function App() {
   const [settings, setSettings] = useState<GameSettings>(() => loadSettings() || DEFAULT_SETTINGS);
   const [cameras, setCameras] = useState<CameraDeviceInfo[]>([]);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [startingCamera, setStartingCamera] = useState(false);
+  const [startingAction, setStartingAction] = useState<'duel' | 'practice' | 'lan' | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   // LAN / Hotspot WebRTC modal state
@@ -123,22 +124,27 @@ export default function App() {
     engineRef.current?.setMageClass(mageClass);
   };
 
-  const handleStartWebcamDuel = async (e?: React.MouseEvent<HTMLButtonElement>) => {
-    e?.currentTarget.blur();
-    if (!engineRef.current || startingCamera) return;
-    setStartingCamera(true);
+  const launchWebcam = async (mode: 'duel' | 'gesture_practice', actionKey: 'duel' | 'practice') => {
+    if (!engineRef.current || startingRef.current) return;
+    startingRef.current = true;
+    setStartingAction(actionKey);
     setCameraError(null);
-    await engineRef.current.startWebcamDuel(false, 'duel');
-    setStartingCamera(false);
+    try {
+      await engineRef.current.startWebcamDuel(false, mode);
+    } finally {
+      startingRef.current = false;
+      setStartingAction(null);
+    }
   };
 
-  const handleStartWebcamPractice = async (e?: React.MouseEvent<HTMLButtonElement>) => {
+  const handleStartWebcamDuel = (e?: React.MouseEvent<HTMLButtonElement>) => {
     e?.currentTarget.blur();
-    if (!engineRef.current || startingCamera) return;
-    setStartingCamera(true);
-    setCameraError(null);
-    await engineRef.current.startWebcamDuel(false, 'gesture_practice');
-    setStartingCamera(false);
+    void launchWebcam('duel', 'duel');
+  };
+
+  const handleStartWebcamPractice = (e?: React.MouseEvent<HTMLButtonElement>) => {
+    e?.currentTarget.blur();
+    void launchWebcam('gesture_practice', 'practice');
   };
 
   const handleStartKeyboardPractice = (e?: React.MouseEvent<HTMLButtonElement>) => {
@@ -166,10 +172,18 @@ export default function App() {
   };
 
   const handleStartLanMatch = async (useCamera: boolean) => {
+    if (!engineRef.current || startingRef.current) return;
     setLanOpen(false);
-    if (useCamera) setStartingCamera(true);
-    await engineRef.current?.startLanMatch(useCamera);
-    setStartingCamera(false);
+    if (useCamera) {
+      startingRef.current = true;
+      setStartingAction('lan');
+    }
+    try {
+      await engineRef.current.startLanMatch(useCamera);
+    } finally {
+      startingRef.current = false;
+      setStartingAction(null);
+    }
   };
 
   const pipDims = PIP_DIMENSIONS[settings.pipSize];
@@ -177,6 +191,7 @@ export default function App() {
     (hud.screen === 'calibration' || (hud.screen === 'playing' && hud.inputMode === 'webcam')) &&
     settings.pipSize !== 'hidden';
   const activeClass = CLASSES[hud.mageClass];
+  const isStarting = startingAction !== null;
 
   const enemyLabel =
     hud.duelMode === 'lan_pvp'
@@ -186,7 +201,10 @@ export default function App() {
       : `Sentinel Lv ${hud.enemyLevel}`;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden select-none" style={{ background: 'var(--ink)' }}>
+    <div
+      className="relative h-[100dvh] w-screen overflow-hidden select-none"
+      style={{ background: 'var(--ink)' }}
+    >
       {/* Isolated WebGL canvas host */}
       <div ref={mountRef} className="fixed inset-0 z-0" data-testid="game-canvas-host" />
 
@@ -223,10 +241,11 @@ export default function App() {
 
       {/* Persistent mirrored webcam video + hand skeleton overlay PiP */}
       <div
-        className="fixed right-3 bottom-3 z-20 overflow-hidden rounded-md border-2 shadow-xl transition-all duration-150"
+        className="fixed right-2.5 bottom-12 z-20 max-w-[44vw] overflow-hidden rounded-md border-2 shadow-xl transition-all duration-150 sm:right-3 sm:bottom-3"
         style={{
           width: showPip ? pipDims.width : 0,
           height: showPip ? pipDims.height : 0,
+          maxHeight: showPip ? '32vw' : 0,
           opacity: showPip ? 1 : 0,
           pointerEvents: showPip ? 'auto' : 'none',
           borderColor: 'var(--gold)',
@@ -236,6 +255,7 @@ export default function App() {
       >
         <video
           ref={videoRef}
+          autoPlay
           playsInline
           muted
           className="absolute inset-0 h-full w-full object-cover"
@@ -250,88 +270,141 @@ export default function App() {
         />
       </div>
 
-      {/* Playing HUD */}
+      {/* Playing HUD (responsive for both desktop & narrow portrait phones) */}
       {hud.screen === 'playing' && (
-        <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4">
-          <div className="flex items-start justify-between gap-4">
-            {/* Top-left: Player Vitality, Mana, Charge & Shield */}
-            <div
-              className="rounded-md border px-3.5 py-2.5 shadow-lg"
-              style={{
-                background: 'rgba(18, 9, 32, 0.84)',
-                borderColor: 'rgba(233, 196, 106, 0.35)',
-                minWidth: 215,
-              }}
-            >
-              <div className="flex items-baseline justify-between gap-3">
-                <span className="text-xs uppercase tracking-wider" style={{ color: activeClass.hex }}>
-                  {hud.mageClass}
-                </span>
-                <span className="tabular-nums text-xs" style={{ color: 'var(--gold)' }}>
-                  Lv {hud.level} · {hud.xpInLevel}/{hud.xpPerLevel} XP
-                </span>
-              </div>
-
-              {/* HP */}
-              <div className="mt-2">
-                <div className="mb-0.5 flex justify-between text-[11px] uppercase tracking-wider">
-                  <span style={{ color: 'var(--text-dim)' }}>HP</span>
-                  <span className="tabular-nums font-medium">{hud.hp}/{hud.maxHp}</span>
-                </div>
-                <div className="relative h-2.5 w-full overflow-hidden rounded-sm border" style={{ borderColor: 'rgba(233,196,106,0.45)', background: 'rgba(0,0,0,0.55)' }}>
-                  <div ref={hpGhostRef} className="absolute inset-0 origin-left" style={{ background: '#ffd6de', transform: 'scaleX(1)' }} />
-                  <div ref={hpFillRef} className="relative h-full w-full origin-left" style={{ background: 'var(--danger)', transform: 'scaleX(1)' }} />
-                </div>
-              </div>
-
-              {/* MP */}
-              <div className="mt-1.5">
-                <div className="mb-0.5 flex justify-between text-[11px] uppercase tracking-wider">
-                  <span style={{ color: 'var(--text-dim)' }}>
-                    {hud.duelMode === 'gesture_practice' ? 'MP (Fast)' : 'MP'}
+        <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-2.5 sm:p-4">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+            {/* Row 1 on mobile: Player Card + Utility Buttons */}
+            <div className="flex items-start justify-between gap-2 sm:contents">
+              {/* Top-left: Player Vitality, Mana, Charge & Shield */}
+              <div
+                className="w-full max-w-[230px] rounded-md border px-2.5 py-2 shadow-lg sm:min-w-[215px] sm:max-w-[240px] sm:px-3.5 sm:py-2.5"
+                style={{
+                  background: 'rgba(18, 9, 32, 0.84)',
+                  borderColor: 'rgba(233, 196, 106, 0.35)',
+                }}
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="truncate text-[11px] uppercase tracking-wider sm:text-xs" style={{ color: activeClass.hex }}>
+                    {hud.mageClass}
                   </span>
-                  <span className="tabular-nums font-medium">{hud.mp}/{hud.maxMp}</span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-sm border" style={{ borderColor: 'rgba(233,196,106,0.4)', background: 'rgba(0,0,0,0.55)' }}>
-                  <div ref={mpFillRef} className="h-full w-full origin-left" style={{ background: 'var(--mana)', transform: 'scaleX(1)' }} />
-                </div>
-              </div>
-
-              {/* Charge meter */}
-              <div className="mt-1.5">
-                <div className="mb-0.5 flex justify-between text-[10px] uppercase tracking-wider">
-                  <span style={{ color: 'var(--text-dim)' }}>Charge</span>
-                  <span className="tabular-nums" style={{ color: hud.chargeRatio >= 1 ? 'var(--gold)' : 'var(--text-dim)' }}>
-                    {Math.round(hud.chargeRatio * 100)}%
+                  <span className="shrink-0 tabular-nums text-[10px] sm:text-xs" style={{ color: 'var(--gold)' }}>
+                    Lv {hud.level} · {hud.xpInLevel}/{hud.xpPerLevel} XP
                   </span>
                 </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-sm" style={{ background: 'rgba(255,255,255,0.12)' }}>
-                  <div ref={chargeFillRef} className="h-full w-full origin-left" style={{ background: 'var(--gold)', transform: 'scaleX(0)' }} />
+
+                {/* HP */}
+                <div className="mt-1.5">
+                  <div className="mb-0.5 flex justify-between text-[10px] uppercase tracking-wider sm:text-[11px]">
+                    <span style={{ color: 'var(--text-dim)' }}>HP</span>
+                    <span className="tabular-nums font-medium">{hud.hp}/{hud.maxHp}</span>
+                  </div>
+                  <div className="relative h-2 w-full overflow-hidden rounded-sm border sm:h-2.5" style={{ borderColor: 'rgba(233,196,106,0.45)', background: 'rgba(0,0,0,0.55)' }}>
+                    <div ref={hpGhostRef} className="absolute inset-0 origin-left" style={{ background: '#ffd6de', transform: 'scaleX(1)' }} />
+                    <div ref={hpFillRef} className="relative h-full w-full origin-left" style={{ background: 'var(--danger)', transform: 'scaleX(1)' }} />
+                  </div>
                 </div>
+
+                {/* MP */}
+                <div className="mt-1">
+                  <div className="mb-0.5 flex justify-between text-[10px] uppercase tracking-wider sm:text-[11px]">
+                    <span style={{ color: 'var(--text-dim)' }}>
+                      {hud.duelMode === 'gesture_practice' ? 'MP (Fast)' : 'MP'}
+                    </span>
+                    <span className="tabular-nums font-medium">{hud.mp}/{hud.maxMp}</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-sm border sm:h-2" style={{ borderColor: 'rgba(233,196,106,0.4)', background: 'rgba(0,0,0,0.55)' }}>
+                    <div ref={mpFillRef} className="h-full w-full origin-left" style={{ background: 'var(--mana)', transform: 'scaleX(1)' }} />
+                  </div>
+                </div>
+
+                {/* Charge meter */}
+                <div className="mt-1">
+                  <div className="mb-0.5 flex justify-between text-[10px] uppercase tracking-wider">
+                    <span style={{ color: 'var(--text-dim)' }}>Charge</span>
+                    <span className="tabular-nums" style={{ color: hud.chargeRatio >= 1 ? 'var(--gold)' : 'var(--text-dim)' }}>
+                      {Math.round(hud.chargeRatio * 100)}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-sm" style={{ background: 'rgba(255,255,255,0.12)' }}>
+                    <div ref={chargeFillRef} className="h-full w-full origin-left" style={{ background: 'var(--gold)', transform: 'scaleX(0)' }} />
+                  </div>
+                </div>
+
+                {hud.shieldActive && (
+                  <div
+                    className="mt-1.5 flex items-center justify-between rounded-sm border px-2 py-0.5 text-[10px] uppercase tracking-wider"
+                    style={{ borderColor: 'rgba(102,255,204,0.5)', background: 'rgba(18,74,62,0.45)', color: 'var(--shield)' }}
+                  >
+                    <span>Arcane Shield</span>
+                    <span className="tabular-nums">{hud.shieldRemaining.toFixed(1)}s</span>
+                  </div>
+                )}
               </div>
 
-              {hud.shieldActive && (
-                <div
-                  className="mt-1.5 flex items-center justify-between rounded-sm border px-2 py-0.5 text-[10px] uppercase tracking-wider"
-                  style={{ borderColor: 'rgba(102,255,204,0.5)', background: 'rgba(18,74,62,0.45)', color: 'var(--shield)' }}
+              {/* Top-right: Utility Icon Buttons */}
+              <div className="pointer-events-auto flex shrink-0 items-center gap-1.5 sm:order-3 sm:gap-2">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={settings.muted ? 'Unmute audio' : 'Mute audio'}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    handleSettingsChange({ muted: !settings.muted });
+                  }}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded border transition-colors sm:h-9 sm:w-9"
+                  style={{
+                    background: 'rgba(18, 9, 32, 0.85)',
+                    borderColor: 'rgba(233, 196, 106, 0.45)',
+                    color: 'var(--gold)',
+                  }}
                 >
-                  <span>Arcane Shield</span>
-                  <span className="tabular-nums">{hud.shieldRemaining.toFixed(1)}s</span>
-                </div>
-              )}
+                  {settings.muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label="Open settings"
+                  onClick={handleOpenSettings}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded border transition-colors sm:h-9 sm:w-9"
+                  style={{
+                    background: 'rgba(18, 9, 32, 0.85)',
+                    borderColor: 'rgba(233, 196, 106, 0.45)',
+                    color: 'var(--gold)',
+                  }}
+                >
+                  <Settings size={15} />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label="Pause game"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    engineRef.current?.pauseGame();
+                  }}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded border transition-colors sm:h-9 sm:w-9"
+                  style={{
+                    background: 'rgba(18, 9, 32, 0.85)',
+                    borderColor: 'rgba(233, 196, 106, 0.45)',
+                    color: 'var(--gold)',
+                  }}
+                >
+                  <Pause size={15} />
+                </button>
+              </div>
             </div>
 
             {/* Top-center: Enemy / Dummy / LAN Rival + Gesture Drill Prompt + Warnings */}
-            <div className="flex flex-col items-center gap-2">
+            <div className="flex flex-col items-center gap-1.5 sm:order-2 sm:gap-2">
               <div
-                className="rounded-md border px-4 py-2 text-center shadow-lg"
+                className="w-full max-w-[290px] rounded-md border px-3 py-1.5 text-center shadow-lg sm:min-w-[260px] sm:px-4 sm:py-2"
                 style={{
                   background: 'rgba(18, 9, 32, 0.84)',
                   borderColor: hud.duelMode === 'lan_pvp' ? 'rgba(102,255,204,0.45)' : 'rgba(233, 196, 106, 0.35)',
-                  minWidth: 260,
                 }}
               >
-                <div className="flex items-center justify-between gap-4 text-[11px] uppercase tracking-wider">
+                <div className="flex items-center justify-between gap-4 text-[10px] uppercase tracking-wider sm:text-[11px]">
                   <span style={{ color: hud.duelMode === 'lan_pvp' ? 'var(--shield)' : '#d89eff' }}>
                     {enemyLabel}
                   </span>
@@ -339,7 +412,7 @@ export default function App() {
                     {hud.ehp}/{hud.eMax}
                   </span>
                 </div>
-                <div className="relative mt-1 h-2.5 w-full overflow-hidden rounded-sm border" style={{ borderColor: 'rgba(233,196,106,0.45)', background: 'rgba(0,0,0,0.55)' }}>
+                <div className="relative mt-1 h-2 w-full overflow-hidden rounded-sm border sm:h-2.5" style={{ borderColor: 'rgba(233,196,106,0.45)', background: 'rgba(0,0,0,0.55)' }}>
                   <div ref={ehpGhostRef} className="absolute inset-0 origin-left" style={{ background: '#f2c9ff', transform: 'scaleX(1)' }} />
                   <div ref={ehpFillRef} className="relative h-full w-full origin-left" style={{ background: hud.duelMode === 'lan_pvp' ? '#49d4a6' : '#b04fd8', transform: 'scaleX(1)' }} />
                 </div>
@@ -355,17 +428,17 @@ export default function App() {
               {/* Guided Gesture Drill Card (Practice Mode) */}
               {hud.drill && (
                 <div
-                  className="rounded border px-4 py-1.5 text-center shadow-lg"
+                  className="max-w-[92vw] rounded border px-3 py-1.5 text-center shadow-lg sm:px-4"
                   style={{
                     background: 'rgba(24, 13, 46, 0.9)',
                     borderColor: 'rgba(233, 196, 106, 0.5)',
                   }}
                 >
-                  <div className="flex items-center justify-center gap-1.5 text-[11px] uppercase tracking-wider" style={{ color: 'var(--gold)' }}>
+                  <div className="flex items-center justify-center gap-1.5 text-[10px] uppercase tracking-wider sm:text-[11px]" style={{ color: 'var(--gold)' }}>
                     <Sparkles size={12} />
-                    <span>Next Gesture: {hud.drill.targetGestureLabel}</span>
+                    <span>Next: {hud.drill.targetGestureLabel}</span>
                   </div>
-                  <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-dim)' }}>
+                  <div className="mt-0.5 text-[10px] sm:text-[11px]" style={{ color: 'var(--text-dim)' }}>
                     {hud.drill.targetName}
                     {hud.inputMode === 'practice' ? ` (${hud.drill.targetKeyHint})` : ''}
                     {' · '}
@@ -378,7 +451,7 @@ export default function App() {
 
               {hud.roundBanner && (
                 <div
-                  className="rounded border px-4 py-1 text-xs font-medium tracking-wider uppercase"
+                  className="max-w-[92vw] rounded border px-3 py-1 text-[11px] font-medium tracking-wider uppercase sm:px-4 sm:text-xs"
                   style={{
                     background: 'rgba(40, 22, 70, 0.92)',
                     borderColor: 'var(--gold)',
@@ -391,7 +464,7 @@ export default function App() {
 
               {hud.inputMode === 'webcam' && hud.handStatus === 'lost' && (
                 <div
-                  className="flex items-center gap-2 rounded border px-3.5 py-1.5 text-xs font-medium"
+                  className="flex items-center gap-2 rounded border px-3 py-1 text-[11px] font-medium sm:px-3.5 sm:py-1.5 sm:text-xs"
                   style={{
                     background: 'rgba(72, 20, 32, 0.9)',
                     borderColor: 'rgba(255, 130, 140, 0.7)',
@@ -406,7 +479,7 @@ export default function App() {
 
               {hud.inputMode === 'webcam' && hud.lowLight && (
                 <div
-                  className="flex items-center gap-2 rounded border px-3.5 py-1.5 text-xs font-medium"
+                  className="flex items-center gap-2 rounded border px-3 py-1 text-[11px] font-medium sm:px-3.5 sm:py-1.5 sm:text-xs"
                   style={{
                     background: 'rgba(78, 44, 12, 0.9)',
                     borderColor: 'rgba(255, 198, 96, 0.7)',
@@ -419,64 +492,12 @@ export default function App() {
                 </div>
               )}
             </div>
-
-            {/* Top-right: Utility Icon Buttons */}
-            <div className="pointer-events-auto flex items-center gap-2">
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label={settings.muted ? 'Unmute audio' : 'Mute audio'}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  handleSettingsChange({ muted: !settings.muted });
-                }}
-                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded border transition-colors"
-                style={{
-                  background: 'rgba(18, 9, 32, 0.85)',
-                  borderColor: 'rgba(233, 196, 106, 0.45)',
-                  color: 'var(--gold)',
-                }}
-              >
-                {settings.muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label="Open settings"
-                onClick={handleOpenSettings}
-                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded border transition-colors"
-                style={{
-                  background: 'rgba(18, 9, 32, 0.85)',
-                  borderColor: 'rgba(233, 196, 106, 0.45)',
-                  color: 'var(--gold)',
-                }}
-              >
-                <Settings size={16} />
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label="Pause game"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  engineRef.current?.pauseGame();
-                }}
-                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded border transition-colors"
-                style={{
-                  background: 'rgba(18, 9, 32, 0.85)',
-                  borderColor: 'rgba(233, 196, 106, 0.45)',
-                  color: 'var(--gold)',
-                }}
-              >
-                <Pause size={16} />
-              </button>
-            </div>
           </div>
 
           {/* Bottom-center gesture / key cue strip */}
           <div className="flex justify-center">
             <div
-              className="rounded border px-4 py-1.5 text-xs tracking-wide"
+              className="max-w-[95vw] rounded border px-3 py-1 text-center text-[10px] tracking-wide sm:px-4 sm:py-1.5 sm:text-xs"
               style={{
                 background: 'rgba(18, 9, 32, 0.8)',
                 borderColor: 'rgba(233, 196, 106, 0.25)',
@@ -484,7 +505,7 @@ export default function App() {
               }}
             >
               {hud.inputMode === 'webcam' ? (
-                <span className="flex items-center gap-3">
+                <span className="flex items-center justify-center gap-2.5 sm:gap-3">
                   <span>
                     Move ({settings.leftHanded ? 'R' : 'L'}):{' '}
                     <strong style={{ color: 'var(--gold)' }}>{formatGestureLabel(hud.gestureMove)}</strong>
@@ -505,37 +526,37 @@ export default function App() {
         </div>
       )}
 
-      {/* Title Screen */}
+      {/* Title Screen — clean mobile portrait & desktop landscape framing */}
       {hud.screen === 'title' && (
         <div
-          className="fixed inset-0 z-20 flex flex-col justify-between p-6 md:p-8"
+          className="fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-6 md:p-8"
           style={{
             background:
-              'linear-gradient(180deg, rgba(12,6,24,0.82) 0%, rgba(12,6,24,0.08) 42%, rgba(12,6,24,0.12) 58%, rgba(12,6,24,0.88) 100%)',
+              'linear-gradient(180deg, rgba(12,6,24,0.86) 0%, rgba(12,6,24,0.06) 36%, rgba(12,6,24,0.08) 54%, rgba(12,6,24,0.92) 100%)',
           }}
         >
-          {/* Upper band: Title lockup + top-right Install & Settings */}
-          <div className="relative flex w-full items-start justify-center pt-1">
-            <div className="absolute top-0 right-0 flex items-center gap-2">
+          {/* Upper band: utility bar sits ABOVE title on mobile so it NEVER overlaps the SVG text */}
+          <div className="relative flex w-full flex-col items-center gap-1.5 sm:pt-1">
+            <div className="flex w-full items-center justify-end gap-2 sm:absolute sm:top-0 sm:right-0 sm:w-auto">
               <PWAInstallButton compact />
               <button
                 type="button"
                 aria-label="Open settings"
                 onClick={handleOpenSettings}
-                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded border transition-colors"
+                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded border transition-colors sm:h-10 sm:w-10"
                 style={{
                   background: 'rgba(20, 10, 38, 0.85)',
                   borderColor: 'rgba(233, 196, 106, 0.45)',
                   color: 'var(--gold)',
                 }}
               >
-                <Settings size={18} />
+                <Settings size={17} />
               </button>
             </div>
 
             <svg
               viewBox="0 0 640 124"
-              className="w-full max-w-[490px]"
+              className="w-full max-w-[340px] sm:max-w-[490px]"
               role="img"
               aria-label="Arcane Gesture"
             >
@@ -585,9 +606,9 @@ export default function App() {
             </svg>
           </div>
 
-          {/* Lower band: Class selector, Duel / Gesture Practice / LAN 1v1 actions & flat control hint */}
+          {/* Lower band: compact single-row class selector + sleek actions */}
           <div className="mx-auto flex w-full max-w-3xl flex-col items-center text-center">
-            <div className="flex flex-wrap justify-center gap-2.5">
+            <div className="grid w-full max-w-md grid-cols-3 gap-1.5 sm:flex sm:w-auto sm:max-w-none sm:flex-wrap sm:justify-center sm:gap-2.5">
               {CLASS_LIST.map((cls) => {
                 const selected = hud.mageClass === cls.id;
                 return (
@@ -596,69 +617,70 @@ export default function App() {
                     type="button"
                     onClick={() => handleSelectClass(cls.id)}
                     aria-pressed={selected}
-                    className="cursor-pointer rounded-md border px-4 py-2 text-sm transition-colors"
+                    className="cursor-pointer rounded-md border px-2 py-1.5 text-[11px] transition-colors sm:px-4 sm:py-2 sm:text-sm"
                     style={{
                       borderColor: selected ? cls.hex : 'rgba(233, 196, 106, 0.35)',
                       background: selected ? 'rgba(72, 42, 132, 0.9)' : 'rgba(20, 10, 38, 0.82)',
                       color: selected ? '#fff' : 'var(--text-dim)',
                     }}
                   >
-                    <div className="flex items-center gap-2 font-medium">
-                      <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: cls.hex }} />
-                      <span>{cls.id}</span>
+                    <div className="flex items-center justify-center gap-1.5 font-medium sm:gap-2">
+                      <span className="inline-block h-2 w-2 shrink-0 rounded-full sm:h-2.5 sm:w-2.5" style={{ background: cls.hex }} />
+                      <span className="truncate">{cls.id}</span>
                     </div>
                   </button>
                 );
               })}
             </div>
 
-            <div className="mt-2 text-xs" style={{ color: 'var(--text-dim)' }}>
+            <div className="mt-1.5 text-[11px] sm:mt-2 sm:text-xs" style={{ color: 'var(--text-dim)' }}>
               {activeClass.tagline}
             </div>
 
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+            <div className="mt-3 flex w-full max-w-xs flex-col items-stretch gap-2 sm:mt-4 sm:w-auto sm:max-w-none sm:flex-row sm:flex-wrap sm:items-center sm:justify-center sm:gap-2.5">
               <button
                 type="button"
                 data-start="true"
-                disabled={startingCamera}
+                disabled={isStarting}
                 onClick={handleStartWebcamDuel}
-                className="flex cursor-pointer items-center gap-2 rounded-md border-2 px-5 py-2.5 text-sm font-medium tracking-wide transition-colors disabled:opacity-60"
+                className="flex cursor-pointer items-center justify-center gap-2 rounded-md border-2 px-5 py-2 text-sm font-medium tracking-wide transition-colors disabled:opacity-60 sm:py-2.5"
                 style={{
                   borderColor: 'var(--gold)',
                   background: 'rgba(110, 68, 198, 0.92)',
                   color: '#fff',
                 }}
               >
-                <Camera size={17} />
-                <span>{startingCamera ? 'Starting Camera…' : 'Start Duel (Webcam)'}</span>
+                <Camera size={16} />
+                <span>{startingAction === 'duel' ? 'Starting Camera…' : 'Start Duel (Webcam)'}</span>
               </button>
 
               <button
                 type="button"
-                disabled={startingCamera}
+                disabled={isStarting}
                 onClick={handleStartWebcamPractice}
-                className="flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2.5 text-sm font-medium transition-colors disabled:opacity-60"
+                className="flex cursor-pointer items-center justify-center gap-2 rounded-md border px-4 py-2 text-xs font-medium transition-colors disabled:opacity-60 sm:py-2.5 sm:text-sm"
                 style={{
                   borderColor: 'rgba(233, 196, 106, 0.6)',
                   background: 'rgba(30, 16, 56, 0.88)',
                   color: 'var(--gold)',
                 }}
               >
-                <Hand size={16} />
-                <span>Gesture Practice (Webcam)</span>
+                <Hand size={15} />
+                <span>{startingAction === 'practice' ? 'Starting Camera…' : 'Gesture Practice (Webcam)'}</span>
               </button>
 
               <button
                 type="button"
+                disabled={isStarting}
                 onClick={() => setLanOpen(true)}
-                className="flex cursor-pointer items-center gap-2 rounded-md border px-4 py-2.5 text-sm font-medium transition-colors"
+                className="flex cursor-pointer items-center justify-center gap-2 rounded-md border px-4 py-2 text-xs font-medium transition-colors disabled:opacity-60 sm:py-2.5 sm:text-sm"
                 style={{
                   borderColor: hud.lanConnected ? 'var(--shield)' : 'rgba(102, 255, 204, 0.48)',
                   background: hud.lanConnected ? 'rgba(18, 74, 62, 0.7)' : 'rgba(14, 38, 36, 0.84)',
                   color: '#a8ffdf',
                 }}
               >
-                <Wifi size={16} />
+                <Wifi size={15} />
                 <span>{hud.lanConnected ? 'LAN Connected' : 'LAN / Hotspot 1v1'}</span>
               </button>
             </div>
@@ -666,8 +688,8 @@ export default function App() {
             <button
               type="button"
               onClick={handleStartKeyboardPractice}
-              className="mt-2.5 flex cursor-pointer items-center gap-1.5 text-xs underline-offset-4 hover:underline"
-              style={{ color: 'rgba(233, 196, 106, 0.82)' }}
+              className="mt-2 flex cursor-pointer items-center gap-1.5 text-[11px] underline-offset-4 hover:underline sm:mt-2.5 sm:text-xs"
+              style={{ color: 'rgba(233, 196, 106, 0.84)' }}
             >
               <Keyboard size={13} />
               <span>No webcam? Practice with Keyboard & Mouse</span>
@@ -675,10 +697,10 @@ export default function App() {
 
             {cameraError && (
               <div
-                className="mt-3 max-w-md rounded border px-4 py-2 text-xs leading-relaxed"
+                className="mt-2.5 max-w-md rounded border px-3 py-1.5 text-[11px] leading-relaxed sm:mt-3 sm:px-4 sm:py-2 sm:text-xs"
                 style={{
                   borderColor: 'rgba(255, 130, 140, 0.65)',
-                  background: 'rgba(65, 16, 28, 0.9)',
+                  background: 'rgba(65, 16, 28, 0.92)',
                   color: '#ffd6da',
                 }}
                 role="alert"
@@ -687,7 +709,7 @@ export default function App() {
               </div>
             )}
 
-            <div className="mt-4 text-center text-xs tracking-wide" style={{ color: 'rgba(243, 236, 255, 0.72)' }}>
+            <div className="mt-3 text-center text-[10px] leading-snug tracking-wide sm:mt-4 sm:text-xs" style={{ color: 'rgba(243, 236, 255, 0.72)' }}>
               Left palm Move · Point Bolt · Peace Twin · Pinch Homing · Palm Blast · Fist→Palm Charge · Two Palms Shield
             </div>
           </div>
@@ -792,25 +814,25 @@ export default function App() {
                 : `${hud.summary.mageClass} · Sentinel Lv ${hud.summary.enemyLevel}`}
             </p>
 
-            <div className="mt-5 grid grid-cols-3 gap-2.5 text-center">
-              <div className="rounded border p-2.5" style={{ borderColor: 'rgba(233,196,106,0.25)', background: 'rgba(0,0,0,0.3)' }}>
-                <div className="tabular-nums text-xl font-semibold" style={{ color: 'var(--gold)' }}>
+            <div className="mt-5 grid grid-cols-3 gap-2 text-center sm:gap-2.5">
+              <div className="rounded border p-2 sm:p-2.5" style={{ borderColor: 'rgba(233,196,106,0.25)', background: 'rgba(0,0,0,0.3)' }}>
+                <div className="tabular-nums text-lg font-semibold sm:text-xl" style={{ color: 'var(--gold)' }}>
                   {hud.summary.enemyHpRemaining}/{hud.summary.enemyMaxHp}
                 </div>
                 <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>
                   Enemy HP
                 </div>
               </div>
-              <div className="rounded border p-2.5" style={{ borderColor: 'rgba(233,196,106,0.25)', background: 'rgba(0,0,0,0.3)' }}>
-                <div className="tabular-nums text-xl font-semibold" style={{ color: '#9ad1ff' }}>
+              <div className="rounded border p-2 sm:p-2.5" style={{ borderColor: 'rgba(233,196,106,0.25)', background: 'rgba(0,0,0,0.3)' }}>
+                <div className="tabular-nums text-lg font-semibold sm:text-xl" style={{ color: '#9ad1ff' }}>
                   {hud.summary.hitsLanded}
                 </div>
                 <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>
                   Hits Landed
                 </div>
               </div>
-              <div className="rounded border p-2.5" style={{ borderColor: 'rgba(233,196,106,0.25)', background: 'rgba(0,0,0,0.3)' }}>
-                <div className="tabular-nums text-xl font-semibold" style={{ color: '#c89eff' }}>
+              <div className="rounded border p-2 sm:p-2.5" style={{ borderColor: 'rgba(233,196,106,0.25)', background: 'rgba(0,0,0,0.3)' }}>
+                <div className="tabular-nums text-lg font-semibold sm:text-xl" style={{ color: '#c89eff' }}>
                   +{hud.summary.xpEarned}
                 </div>
                 <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>

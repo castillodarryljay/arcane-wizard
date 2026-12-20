@@ -13,22 +13,25 @@ const LOW_LIGHT_THRESHOLD = 52; // 0..255 mean luminance
 export function formatCameraError(error: unknown): string {
   const err = error as { name?: string; message?: string } | null;
   const name = err?.name || '';
+  const msg = err?.message || String(error);
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return 'Camera permission was denied. Allow camera access in your browser settings, then try again (or use Practice Mode).';
+    return 'Camera permission was denied. Allow camera access in your browser settings, then try again (or use Keyboard/Mouse).';
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-    return 'No webcam was found on this device. Connect a camera or launch Practice Mode with keyboard & mouse.';
+    return 'No webcam was found on this device. Connect a camera or practice with keyboard & mouse.';
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return 'Your camera is already in use by another application. Close it or pick another camera in Settings.';
+    return 'Your camera is already in use by another app. Close it or pick another camera in Settings.';
   }
   if (name === 'OverconstrainedError') {
     return 'Selected camera could not start with the requested settings. Pick another camera in Settings.';
   }
+  if (name === 'AbortError' || /interrupted by a new load request/i.test(msg)) {
+    return 'Camera startup was interrupted. Please tap Start once more to retry.';
+  }
   if (name === 'SecurityError') {
     return 'Camera access requires HTTPS or localhost.';
   }
-  const msg = err?.message || String(error);
   return `Camera or hand tracking failed: ${msg}`;
 }
 
@@ -47,6 +50,59 @@ export async function listVideoCameras(): Promise<CameraDeviceInfo[]> {
   }
 }
 
+async function safePlayVideo(video: HTMLVideoElement): Promise<void> {
+  // Ensure mobile Safari / Chrome inline muted autoplay attributes are always present
+  video.muted = true;
+  video.defaultMuted = true;
+  video.playsInline = true;
+  video.setAttribute('playsinline', '');
+  video.setAttribute('webkit-playsinline', '');
+  video.setAttribute('muted', '');
+  video.setAttribute('autoplay', '');
+
+  // Wait briefly for metadata so play() isn't raced against srcObject initialization
+  if (video.readyState < 1) {
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        video.removeEventListener('loadedmetadata', finish);
+        video.removeEventListener('canplay', finish);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      video.addEventListener('loadedmetadata', finish, { once: true });
+      video.addEventListener('canplay', finish, { once: true });
+      const timer = window.setTimeout(finish, 2000);
+    });
+  }
+
+  // Try play(), gracefully handling AbortError on mobile Chrome ("interrupted by a new load request")
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const p = video.play();
+      if (p !== undefined) await p;
+      return;
+    } catch (err) {
+      const name = (err as { name?: string } | null)?.name || '';
+      const msg = (err as { message?: string } | null)?.message || String(err);
+      const isInterrupted =
+        name === 'AbortError' || /interrupted by a new load request/i.test(msg);
+      if (isInterrupted && attempt === 0) {
+        await new Promise((r) => window.setTimeout(r, 150));
+        if (!video.paused && video.readyState >= 2) return;
+        continue;
+      }
+      if (isInterrupted && video.readyState >= 2) {
+        // Stream is already active and rendering frames; don't abort startup
+        return;
+      }
+      throw err;
+    }
+  }
+}
+
 export class HandTracker {
   private landmarker: HandLandmarker | null = null;
   private video: HTMLVideoElement | null = null;
@@ -54,6 +110,7 @@ export class HandTracker {
   private ovCtx: CanvasRenderingContext2D | null = null;
   private stream: MediaStream | null = null;
   private activeCameraId = '';
+  private startPromise: Promise<CameraDeviceInfo[]> | null = null;
   private lastVideoTime = -1;
   private lastBrightnessSampleAt = 0;
   private currentBrightness = 120;
@@ -69,7 +126,12 @@ export class HandTracker {
   }
 
   public isReady(): boolean {
-    return Boolean(this.landmarker && this.video && this.stream);
+    return Boolean(this.landmarker && this.video && this.stream && this.hasLiveTrack());
+  }
+
+  private hasLiveTrack(): boolean {
+    if (!this.stream) return false;
+    return this.stream.getVideoTracks().some((t) => t.readyState === 'live');
   }
 
   public getActiveCameraId(): string {
@@ -82,25 +144,61 @@ export class HandTracker {
     this.ovCtx = overlay ? overlay.getContext('2d') : null;
   }
 
-  public async start(preferredCameraId = ''): Promise<CameraDeviceInfo[]> {
+  public start(preferredCameraId = ''): Promise<CameraDeviceInfo[]> {
+    // Serialize concurrent start requests so a double-tap never interrupts video.play()
+    if (this.startPromise) return this.startPromise;
+
+    this.startPromise = this.doStart(preferredCameraId).finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async doStart(preferredCameraId: string): Promise<CameraDeviceInfo[]> {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('This browser does not support webcam capture (getUserMedia).');
+    }
+
+    const sameCameraRequested =
+      !preferredCameraId || preferredCameraId === this.activeCameraId;
+
+    // Reuse already-live stream for the same camera to prevent interrupting video playback
+    if (this.stream && this.hasLiveTrack() && sameCameraRequested) {
+      if (this.video) {
+        if (this.video.srcObject !== this.stream) {
+          this.video.srcObject = this.stream;
+        }
+        if (this.video.paused) {
+          await safePlayVideo(this.video);
+        }
+      }
+      if (!this.landmarker) {
+        await this.ensureLandmarker();
+      }
+      return listVideoCameras();
     }
 
     this.stopStream();
 
     const videoConstraints: MediaTrackConstraints = preferredCameraId
-      ? { deviceId: { exact: preferredCameraId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-      : { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } };
+      ? {
+          deviceId: { exact: preferredCameraId },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        }
+      : {
+          facingMode: 'user',
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        };
 
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
     } catch (err) {
-      // Fallback if the previously saved cameraId is disconnected
       if (preferredCameraId) {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
           audio: false,
         });
       } else {
@@ -112,33 +210,40 @@ export class HandTracker {
     const trackSettings = stream.getVideoTracks()[0]?.getSettings();
     this.activeCameraId = trackSettings?.deviceId || preferredCameraId;
 
-    if (this.video) {
-      this.video.srcObject = stream;
-      await this.video.play();
-    }
-
-    if (!this.landmarker) {
-      const fileset = await FilesetResolver.forVisionTasks(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
-      );
-      const makeOpts = (delegate: 'GPU' | 'CPU') => ({
-        baseOptions: {
-          modelAssetPath:
-            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-          delegate,
-        },
-        runningMode: 'VIDEO' as const,
-        numHands: 2,
-      });
-      try {
-        this.landmarker = await HandLandmarker.createFromOptions(fileset, makeOpts('GPU'));
-      } catch {
-        this.landmarker = await HandLandmarker.createFromOptions(fileset, makeOpts('CPU'));
+    try {
+      if (this.video) {
+        this.video.srcObject = stream;
+        await safePlayVideo(this.video);
       }
+      await this.ensureLandmarker();
+    } catch (err) {
+      this.stopStream();
+      throw err;
     }
 
     this.lastVideoTime = -1;
     return listVideoCameras();
+  }
+
+  private async ensureLandmarker(): Promise<void> {
+    if (this.landmarker) return;
+    const fileset = await FilesetResolver.forVisionTasks(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
+    );
+    const makeOpts = (delegate: 'GPU' | 'CPU') => ({
+      baseOptions: {
+        modelAssetPath:
+          'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        delegate,
+      },
+      runningMode: 'VIDEO' as const,
+      numHands: 2,
+    });
+    try {
+      this.landmarker = await HandLandmarker.createFromOptions(fileset, makeOpts('GPU'));
+    } catch {
+      this.landmarker = await HandLandmarker.createFromOptions(fileset, makeOpts('CPU'));
+    }
   }
 
   private sampleBrightness(nowMs: number): number {
@@ -161,11 +266,6 @@ export class HandTracker {
     return this.currentBrightness;
   }
 
-  /**
-   * Runs inference inside requestAnimationFrame when a new video frame is available.
-   * Assigns Move vs Cast slots using MediaPipe handedness with mirrored-X spatial fallback,
-   * and respects leftHanded mode.
-   */
   public detectFrame(leftHanded: boolean): HandFrameResult | null {
     if (!this.landmarker || !this.video || this.video.readyState < 2) return null;
     const nowMs = performance.now();
@@ -177,7 +277,13 @@ export class HandTracker {
     }
     this.lastVideoTime = this.video.currentTime;
 
-    const res = this.landmarker.detectForVideo(this.video, nowMs);
+    let res;
+    try {
+      res = this.landmarker.detectForVideo(this.video, nowMs);
+    } catch {
+      return null;
+    }
+
     const rawList: TrackedHand[] = (res.landmarks || []).map((lm, idx) => {
       const cat = res.handednesses?.[idx]?.[0];
       const categoryName = cat?.categoryName;
@@ -185,7 +291,7 @@ export class HandTracker {
         categoryName === 'Left' || categoryName === 'Right' ? categoryName : undefined;
       return {
         lm,
-        x: 1 - lm[0].x, // mirrored screen coordinate
+        x: 1 - lm[0].x,
         y: lm[0].y,
         span: handSpan(lm),
         handedness,
@@ -204,7 +310,6 @@ export class HandTracker {
     let cast: TrackedHand | null = null;
 
     if (rawList.length === 2) {
-      // Sort mirrored X: leftmost on screen = user's left hand in standard mirrored webcam view
       const sorted = [...rawList].sort((a, b) => a.x - b.x);
       const userLeft = sorted[0];
       const userRight = sorted[1];
@@ -212,9 +317,6 @@ export class HandTracker {
       cast = leftHanded ? userLeft : userRight;
     } else if (rawList.length === 1) {
       const h = rawList[0];
-      // Use screen-half + handedness heuristic so single left hand can still move cleanly
-      // MediaPipe reports anatomical handedness on unmirrored frame:
-      // In mirrored selfie mode, MediaPipe's "Left" label is actually the user's RIGHT hand.
       const isUsersRight = h.handedness ? h.handedness === 'Left' : h.x >= 0.5;
       const isCastHand = leftHanded ? !isUsersRight : isUsersRight;
       if (isCastHand) cast = h;
@@ -247,14 +349,12 @@ export class HandTracker {
         ctx.stroke();
       }
 
-      // Small joint dots
       for (let i = 0; i < hand.lm.length; i++) {
         ctx.beginPath();
         ctx.arc(hand.lm[i].x * w, hand.lm[i].y * h, i === 8 || i === 4 ? 3.5 : 2, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Fix original bug: un-mirror text so "MOVE" / "CAST" reads forwards on the mirrored canvas
       const lx = hand.lm[0].x * w;
       const ly = Math.min(h - 8, hand.lm[0].y * h + 16);
       ctx.save();
@@ -279,6 +379,7 @@ export class HandTracker {
       this.stream = null;
     }
     if (this.video) {
+      this.video.pause();
       this.video.srcObject = null;
     }
     if (this.ovCtx && this.overlayCanvas) {

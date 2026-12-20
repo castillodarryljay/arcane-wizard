@@ -316,7 +316,9 @@ export class ArcaneGameEngine {
     pmrem.dispose();
 
     this.cam = new THREE.PerspectiveCamera(68, width / height, 0.05, 120);
-    this.cam.position.set(0, 2.65, 10.6);
+    const isPortraitInit = width / height < 1;
+    this.cam.position.set(0, isPortraitInit ? 2.2 : 2.65, isPortraitInit ? 12.2 : 10.6);
+    _lookTarget.set(0, isPortraitInit ? 0.55 : 1.7, -5.5);
     this.cam.lookAt(_lookTarget);
     this.scene.add(this.cam);
 
